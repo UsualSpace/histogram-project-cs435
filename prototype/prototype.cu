@@ -30,8 +30,7 @@ using std::string;
 
 enum Modes { CPU = 0, GPU_SIMPLE };
 static const int NUM_BINS = 256;
-static const int COARSE_FACTOR = 3;
-static string JSON_LOG = "log_2026-11-25.json";
+static string JSON_LOG = "log_2026-11-29.json";
 
 #define CUDACHECK(err)                                                                                                 \
     do {                                                                                                               \
@@ -60,14 +59,17 @@ class Timer {
     Timer(bool isCpu) {
         this->isCpu = isCpu;
 
+        this->reset();
+    }
+
+    void reset() {
+        m_beg = Clock::now();
         if (!isCpu) {
             cudaEventCreate(&start);
             cudaEventCreate(&stop);
             cudaEventRecord(start);
         }
     }
-
-    void reset() { m_beg = Clock::now(); }
 
     double elapsedMs() const {
         if (isCpu) {
@@ -119,6 +121,7 @@ __global__ void histogram_kernel_6(unsigned char* image, unsigned int* bins, uns
 }
 
 /* Fig 9.9
+    Histogram kernel with private bins per thread block in global memory
  */
 __global__ void histogram_kernel_9(unsigned char* image, unsigned int* bins, unsigned int* bins_pool,
                                    unsigned int width, unsigned int height) {
@@ -161,17 +164,22 @@ __global__ void histogram_kernel_10(unsigned char* image, unsigned int* bins, un
     }
 }
 
-/* Fig 9.12 */
-__global__ void histogram_kernel_12(unsigned char* image, unsigned int* bins, unsigned int width, unsigned int height) {
+/* Fig 9.12
+    Coarsening using contiguous partitioning
+    Fig 9.10 but each thread reads more than one input data
+    Memory access is not ideal
+*/
+__global__ void histogram_kernel_12(unsigned char* image, unsigned int* bins, unsigned int width, unsigned int height,
+                                    const int coarseFactor) {
     __shared__ unsigned int bins_s[NUM_BINS];
     for (unsigned int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
         bins_s[b] = 0;
     }
     __syncthreads();
 
-    unsigned int segment = COARSE_FACTOR * blockIdx.x * blockDim.x;
-    for (unsigned int c = 0; c < COARSE_FACTOR; ++c) {
-        unsigned int i = segment + threadIdx.x * COARSE_FACTOR + c;
+    unsigned int segment = coarseFactor * blockIdx.x * blockDim.x;
+    for (unsigned int c = 0; c < coarseFactor; ++c) {
+        unsigned int i = segment + threadIdx.x * coarseFactor + c;
         if (i < width * height) {
             unsigned char b = image[i];
             cuda::atomic_ref<unsigned int, cuda::thread_scope_block> bins_s_ref(bins_s[b]);
@@ -187,15 +195,19 @@ __global__ void histogram_kernel_12(unsigned char* image, unsigned int* bins, un
     }
 }
 
-/* Fig 9.14 */
-__global__ void histogram_kernel_14(unsigned char* image, unsigned int* bins, unsigned int width, unsigned int height) {
+/* Fig 9.14
+    Coarsening using interleaved partitioning
+    Identical to the previous kernel except for the assignment of `i`
+*/
+__global__ void histogram_kernel_14(unsigned char* image, unsigned int* bins, unsigned int width, unsigned int height,
+                                    const int coarseFactor) {
     __shared__ unsigned int bins_s[NUM_BINS];
     for (unsigned int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
         bins_s[b] = 0;
     }
     __syncthreads();
-    unsigned int segment = COARSE_FACTOR * blockIdx.x * blockDim.x;
-    for (unsigned int c = 0; c < COARSE_FACTOR; ++c) {
+    unsigned int segment = coarseFactor * blockIdx.x * blockDim.x;
+    for (unsigned int c = 0; c < coarseFactor; ++c) {
         unsigned int i = segment + c * blockDim.x + threadIdx.x;
         if (i < width * height) {
             unsigned char b = image[i];
@@ -212,18 +224,22 @@ __global__ void histogram_kernel_14(unsigned char* image, unsigned int* bins, un
     }
 }
 
-/* Fig 9.15 */
-__global__ void histogram_kernel_15(unsigned char* image, unsigned int* bins, unsigned int width, unsigned int height) {
+/* Fig 9.15
+    Thread-level privatization
+    COARSE_FACTOR + a running sum of values
+*/
+__global__ void histogram_kernel_15(unsigned char* image, unsigned int* bins, unsigned int width, unsigned int height,
+                                    const int coarseFactor) {
     __shared__ unsigned int bins_s[NUM_BINS];
     for (unsigned int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
         bins_s[b] = 0;
     }
     __syncthreads();
-    unsigned int segment = COARSE_FACTOR * blockIdx.x * blockDim.x;
+    unsigned int segment = coarseFactor * blockIdx.x * blockDim.x;
     if (segment + threadIdx.x < width * height) {
         unsigned int b = image[segment + threadIdx.x];
         unsigned int bin_r = 1;
-        for (unsigned int c = 1; c < COARSE_FACTOR; ++c) {
+        for (unsigned int c = 1; c < coarseFactor; ++c) {
             unsigned int i = segment + c * blockDim.x + threadIdx.x;
             if (i < width * height) {
                 unsigned char bNext = image[i];
@@ -251,7 +267,7 @@ __global__ void histogram_kernel_15(unsigned char* image, unsigned int* bins, un
 
 int main(int argc, const char* argv[]) {
     if (argc < 5) {
-        printf("usage: %s filename width height mode [iterations]\n", argv[0]);
+        printf("usage: %s filename width height mode [iterations] [coarse] [tpb]\n", argv[0]);
         printf("\tmode is 0=cpu, 1-6 for different flavors of GPU\n");
         exit(1);
     }
@@ -261,6 +277,8 @@ int main(int argc, const char* argv[]) {
     int height = atoi(argv[3]);
     int mode = atoi(argv[4]);
     int iters = argc > 5 ? atoi(argv[5]) : 1;
+    int coarseFactor = argc > 6 ? atoi(argv[6]) : 3;
+    float tpb = argc > 7 ? atoi(argv[7]) : 1024.0;
 
     if (width < 2 || height < 2 || mode < Modes::CPU) {
         printf("Please enter reasonable values\n");
@@ -282,33 +300,36 @@ int main(int argc, const char* argv[]) {
     fread(data_host, img_size, 1, f);
     fclose(f);
 
-    for (int i = 0; i < NUM_BINS; i++) {
-        bins_host[i] = 0;
-    }
-
     unsigned char* data_device = 0;
     unsigned int* bins_device = 0;
 
     if (mode != Modes::CPU) {
         CUDACHECK(cudaMalloc((void**)&data_device, img_size));
         CUDACHECK(cudaMalloc((void**)&bins_device, bin_data_size));
+        CUDACHECK(cudaMemset(bins_device, 0, bin_data_size));
     }
 
     Timer t(mode == Modes::CPU);
 
-    for (int iter = 0; iter < iters; iter++) {
+    for (int iter = 0; iter <= iters; iter++) {
+        if (iter == 1) {
+            // the first iteration is warmup, so start timing here
+            if (mode != Modes::CPU) {
+                // reset the bin count
+                CUDACHECK(cudaMemset(bins_device, 0, bin_data_size));
+            }
+            t.reset();
+        }
+
         if (mode == Modes::CPU) {
             histogram_sequential(data_host, bins_host, width, height);
         } else {
             CUDACHECK(cudaMemcpy(data_device, data_host, img_size, cudaMemcpyHostToDevice));
-            CUDACHECK(cudaMemcpy(bins_device, bins_host, bin_data_size, cudaMemcpyHostToDevice));
-
-            dim3 dimGrid(ceil(width * height / 1024.0));
+            dim3 dimGrid(ceil(width * height / tpb));
             if (mode == Modes::GPU_SIMPLE) {
-                histogram_kernel_6<<<dimGrid, dim3(1024)>>>(data_device, bins_device, width, height);
+                histogram_kernel_6<<<dimGrid, dim3(tpb)>>>(data_device, bins_device, width, height);
             } else if (mode == 15) {
-                // TODO: reduce based on coarsening factor
-                histogram_kernel_15<<<dimGrid, dim3(1024)>>>(data_device, bins_device, width, height);
+                histogram_kernel_15<<<dimGrid, dim3(tpb)>>>(data_device, bins_device, width, height, coarseFactor);
             } else {
                 // the rest
                 printf("Implement me\n");
@@ -320,7 +341,8 @@ int main(int argc, const char* argv[]) {
     }
 
     double elapsedMs = t.elapsedMs();
-    printf("Time for size %d, algorithm %d, repeated %d: %.3f ms\n", height * width, mode, iters, elapsedMs);
+    printf("Time for size %d, algorithm %d, coarse %d, tpb %.0f, repeated %d: %.3f ms\n", height * width, mode,
+           coarseFactor, tpb, iters, elapsedMs);
 
     // print_bins(bins_host);
 
@@ -353,6 +375,8 @@ int main(int argc, const char* argv[]) {
     j["meta"]["fname"] = fname;
     j["meta"]["algo"] = mode;
     j["meta"]["iters"] = iters;
+    j["meta"]["tpb"] = tpb;
+    j["meta"]["coarseFactor"] = coarseFactor;
 
     unsigned long milliseconds_since_epoch =
         std::chrono::system_clock::now().time_since_epoch() / std::chrono::milliseconds(1);
