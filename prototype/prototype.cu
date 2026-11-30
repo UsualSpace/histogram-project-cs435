@@ -30,7 +30,7 @@ using std::string;
 
 enum Modes { CPU = 0, GPU_SIMPLE };
 static const int NUM_BINS = 256;
-static string JSON_LOG = "log_2026-11-29.json";
+static string JSON_LOG = "log_2026-11-30.json";
 
 #define CUDACHECK(err)                                                                                                 \
     do {                                                                                                               \
@@ -225,7 +225,7 @@ __global__ void histogram_kernel_14(unsigned char* image, unsigned int* bins, un
 }
 
 /* Fig 9.15
-    Thread-level privatization
+    Thread-level privatization; interleaved partitioning
     COARSE_FACTOR + a running sum of values
 */
 __global__ void histogram_kernel_15(unsigned char* image, unsigned int* bins, unsigned int width, unsigned int height,
@@ -295,7 +295,11 @@ int main(int argc, const char* argv[]) {
     unsigned int bin_data_size = NUM_BINS * sizeof(int);
 
     unsigned char* data_host = (unsigned char*)malloc(img_size);
-    unsigned int* bins_host = (unsigned int*)malloc(bin_data_size);
+    unsigned int* bins_host = (unsigned int*)calloc(NUM_BINS, sizeof(int));
+    if (data_host == NULL || bins_host == NULL) {
+        printf("Failed to allocate memory\n");
+        return 1;
+    }
 
     fread(data_host, img_size, 1, f);
     fclose(f);
