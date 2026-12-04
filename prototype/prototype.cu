@@ -30,7 +30,7 @@ using std::string;
 
 enum Modes { CPU = 0, GPU_SIMPLE };
 static const int NUM_BINS = 256;
-static string JSON_LOG = "log_2026-11-30.json";
+static string JSON_LOG = "log_2026-12-03.json";
 
 #define CUDACHECK(err)                                                                                                 \
     do {                                                                                                               \
@@ -329,11 +329,13 @@ int main(int argc, const char* argv[]) {
             histogram_sequential(data_host, bins_host, width, height);
         } else {
             CUDACHECK(cudaMemcpy(data_device, data_host, img_size, cudaMemcpyHostToDevice));
-            dim3 dimGrid(ceil(width * height / tpb));
+            int elementsPerBlock = tpb * coarseFactor;
+            int numBlocks = ceil(width * height) / elementsPerBlock;
+
             if (mode == Modes::GPU_SIMPLE) {
-                histogram_kernel_6<<<dimGrid, dim3(tpb)>>>(data_device, bins_device, width, height);
+                histogram_kernel_6<<<numBlocks, dim3(tpb)>>>(data_device, bins_device, width, height);
             } else if (mode == 15) {
-                histogram_kernel_15<<<dimGrid, dim3(tpb)>>>(data_device, bins_device, width, height, coarseFactor);
+                histogram_kernel_15<<<numBlocks, dim3(tpb)>>>(data_device, bins_device, width, height, coarseFactor);
             } else {
                 // the rest
                 printf("Implement me\n");
