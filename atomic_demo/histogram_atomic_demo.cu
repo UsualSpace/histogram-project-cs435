@@ -21,6 +21,7 @@
 #endif
 
 #define HIST_ARGS unsigned char* image, unsigned int* bins, unsigned int n
+#define TRIALS 3
 
 void histogram_sequential(HIST_ARGS);
 __global__ void histogram_naive(HIST_ARGS);
@@ -156,23 +157,13 @@ int main(int argc, char** argv) {
 
     printf("Finished preparing all bins.\n");
 
-    //Prepare image transfer to device.
-    if(verbose) printf("Transferring loaded image from %s to device...\n", image_path);
-
+    //Prepare memory for subsequent image transfers.
     err = cudaMalloc((void**)&image_D, pixel_count);
     if(err != cudaSuccess) {
         fprintf(stderr, "Failed to transfer image at path \"%s\" to device: %s\n", image_path, cudaGetErrorString(err));
         cleanup();
         return EXIT_FAILURE;
     }
-
-    err = cudaMemcpy(image_D, image, pixel_count, cudaMemcpyHostToDevice);
-    if(err != cudaSuccess) {
-        fprintf(stderr, "CUDA error during transfer of image at %s to device: %s\n", image_path, cudaGetErrorString(err));
-        cleanup();
-        return EXIT_FAILURE;
-    }
-
 
     if(verbose) printf("Finished transferring image from %s to device.\n", image_path);
 
@@ -187,20 +178,25 @@ int main(int argc, char** argv) {
     cudaEventCreate(&start_d);
     cudaEventCreate(&stop_d);
 
-    double histogram_sequential_elapsed_ms;
-    float histogram_naive_elapsed_ms;
-    float histogram_atomic_elapsed_ms;
+    double histogram_sequential_elapsed_ms = 0.0;
+    float histogram_naive_elapsed_ms = 0.0;
+    float histogram_atomic_elapsed_ms = 0.0;
 
     //Time sequential histogram.
     if(verbose) printf("Beginning sequential histogram computation...\n"); 
-   
-    clock_gettime(CLOCK_MONOTONIC, &start_h);
-    histogram_sequential(image, bins_sequential_H, pixel_count);
-    clock_gettime(CLOCK_MONOTONIC, &stop_h);
+    
+    for(int i = 0; i < TRIALS; ++i) {
+        clock_gettime(CLOCK_MONOTONIC, &start_h);
+        histogram_sequential(image, bins_sequential_H, pixel_count);
+        clock_gettime(CLOCK_MONOTONIC, &stop_h);
 
-    histogram_sequential_elapsed_ms = 
-        (stop_h.tv_sec - start_h.tv_sec) * 1000.0 + 
-        (stop_h.tv_nsec - start_h.tv_nsec) / 1000000.0;
+        histogram_sequential_elapsed_ms += 
+            (stop_h.tv_sec - start_h.tv_sec) * 1000.0 + 
+            (stop_h.tv_nsec - start_h.tv_nsec) / 1000000.0;
+
+    }
+
+    histogram_sequential_elapsed_ms /= (double)TRIALS;
 
     if(verbose) printf("Finished sequential histogram computation.\n"); 
 
@@ -211,37 +207,86 @@ int main(int argc, char** argv) {
 
     //Time naive histogram.
     if(verbose) printf("Beginning naive histogram computation...\n"); 
+    
+    for(int i = 0; i < TRIALS; ++i) {
+        cudaEventRecord(start_d);
 
-    cudaEventRecord(start_d);
-    histogram_naive<<<blocks, threads>>>(image_D, bins_naive_D, pixel_count);
-    cudaEventRecord(stop_d);
-    cudaEventSynchronize(stop_d);
-    cudaEventElapsedTime(&histogram_naive_elapsed_ms, start_d, stop_d);
+        //Prepare image transfer to device.
+        if(verbose) printf("Transferring loaded image from %s to device...\n", image_path);
+
+        err = cudaMemcpy(image_D, image, pixel_count, cudaMemcpyHostToDevice);
+        if(err != cudaSuccess) {
+            fprintf(stderr, "CUDA error during transfer of image at %s to device: %s\n", image_path, cudaGetErrorString(err));
+            cleanup();
+            return EXIT_FAILURE;
+        }
+
+        histogram_naive<<<blocks, threads>>>(image_D, bins_naive_D, pixel_count);
+
+        //Transfer data back from device. 
+        if(verbose) printf("(Trial #%d) Transferring naive histogram results from device to host...\n", i + 1); 
+        cudaMemcpy(bins_naive_H, bins_naive_D, byte_count, cudaMemcpyDeviceToHost);
+        if(verbose) printf("(Trial #%d) Finished transferring naive histogram results from device to host.\n", i + 1); 
+
+        cudaEventRecord(stop_d);
+        cudaEventSynchronize(stop_d);
+
+        float local_ms;
+        cudaEventElapsedTime(&local_ms, start_d, stop_d);
+
+        histogram_naive_elapsed_ms += local_ms;
   
-    err = cudaGetLastError();
-    if(err != cudaSuccess) {
-        fprintf(stderr, "CUDA error during histogram naive computation: %s\n", cudaGetErrorString(err));
-        cleanup();
-        return EXIT_FAILURE;
+        err = cudaGetLastError();
+        if(err != cudaSuccess) {
+            fprintf(stderr, "CUDA error during histogram naive computation: %s\n", cudaGetErrorString(err));
+            cleanup();
+            return EXIT_FAILURE;
+        }
     }
+
+    histogram_naive_elapsed_ms /= (float)TRIALS;
 
     if(verbose) printf("Finished naive histogram computation.\n"); 
 
     //Time atomic histogram. 
     if(verbose) printf("Beginning atomic histogram computation...\n"); 
     
-    cudaEventRecord(start_d);
-    histogram_atomic<<<blocks, threads>>>(image_D, bins_atomic_D, pixel_count); 
-    cudaEventRecord(stop_d);
-    cudaEventSynchronize(stop_d);
-    cudaEventElapsedTime(&histogram_atomic_elapsed_ms, start_d, stop_d);
-    
-    err = cudaGetLastError();
-    if(err != cudaSuccess) {
-        fprintf(stderr, "CUDA error during histogram atomic computation: %s\n", cudaGetErrorString(err));
-        cleanup();
-        return EXIT_FAILURE;
+    for(int i = 0; i < TRIALS; ++i) {
+        cudaEventRecord(start_d);
+
+        //Prepare image transfer to device.
+        if(verbose) printf("Transferring loaded image from %s to device...\n", image_path);
+
+        err = cudaMemcpy(image_D, image, pixel_count, cudaMemcpyHostToDevice);
+        if(err != cudaSuccess) {
+            fprintf(stderr, "CUDA error during transfer of image at %s to device: %s\n", image_path, cudaGetErrorString(err));
+            cleanup();
+            return EXIT_FAILURE;
+        }
+        
+        histogram_atomic<<<blocks, threads>>>(image_D, bins_atomic_D, pixel_count); 
+
+        //Transfer data back from device. 
+        if(verbose) printf("(Trial #%d) Transferring atomic histogram results from device to host...\n", i + 1); 
+        cudaMemcpy(bins_atomic_H, bins_atomic_D, byte_count, cudaMemcpyDeviceToHost);
+        if(verbose) printf("(Trial #%d) Finished transferring atomic histogram results from device to host.\n", i + 1); 
+
+        cudaEventRecord(stop_d);
+        cudaEventSynchronize(stop_d);
+
+        float local_ms;
+        cudaEventElapsedTime(&local_ms, start_d, stop_d);
+        histogram_atomic_elapsed_ms += local_ms;
+
+        err = cudaGetLastError();
+        if(err != cudaSuccess) {
+            fprintf(stderr, "CUDA error during histogram atomic computation: %s\n", cudaGetErrorString(err));
+            cleanup();
+            return EXIT_FAILURE;
+        }
     }
+
+    histogram_atomic_elapsed_ms /= (float)TRIALS;
 
     if(verbose) printf("Finished atomic histogram computation.\n"); 
 
@@ -250,12 +295,6 @@ int main(int argc, char** argv) {
     //Cleanup events.
     cudaEventDestroy(start_d);
     cudaEventDestroy(stop_d);
-
-    //Transfer data back from device. 
-    if(verbose) printf("Transferring histogram results from device to host...\n"); 
-    cudaMemcpy(bins_naive_H, bins_naive_D, byte_count, cudaMemcpyDeviceToHost);
-    cudaMemcpy(bins_atomic_H, bins_atomic_D, byte_count, cudaMemcpyDeviceToHost);
-    if(verbose) printf("Finished transferring histogram results from device to host.\n"); 
  
     //Construct summary of findings, output to new file at output_path.
     if(verbose) printf("Writing results to %s...\n", output_path);
