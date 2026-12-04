@@ -30,7 +30,7 @@ using std::string;
 
 enum Modes { CPU = 0, GPU_SIMPLE };
 static const int NUM_BINS = 256;
-static string JSON_LOG = "log_2026-12-03.json";
+static string JSON_LOG = "log_2026-12-04.json";
 
 #define CUDACHECK(err)                                                                                                 \
     do {                                                                                                               \
